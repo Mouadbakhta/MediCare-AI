@@ -80,7 +80,7 @@ services:
     image: ${ECR_REGISTRY}/medicare/ml:${IMAGE_TAG}
     restart: unless-stopped
     networks: [ml-private]
-    mem_limit: 512m
+    mem_limit: 768m
 
   nutrition:
     image: ${ECR_REGISTRY}/medicare/nutrition:${IMAGE_TAG}
