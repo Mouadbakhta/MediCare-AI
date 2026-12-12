@@ -1,0 +1,153 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # GitHub OIDC -> AWS role, no long-lived AWS keys
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}                   # e.g. eu-west-3
+  ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}               # <account>.dkr.ecr.<region>.amazonaws.com
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build-push:
+    needs: ci
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [backend, frontend, nutrition]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/medicare/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REGISTRY }}/medicare/${{ matrix.service }}:latest
+          # The browser calls the API through the same public domain (Caddy routes /api/*).
+          build-args: |
+            NEXT_PUBLIC_API_URL=${{ vars.PUBLIC_URL }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  build-ml:
+    # Runs only once the ML team has uploaded the model and MODEL_S3_URI is set.
+    # Until then the platform deploys with ML_MODE=static and no ML container.
+    needs: ci
+    if: vars.MODEL_S3_URI != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Fetch the trained model
+        run: |
+          mkdir -p ml/models
+          aws s3 cp "${{ vars.MODEL_S3_URI }}" ml/models/diabetes_risk_model.joblib \
+            --region "${{ vars.MODEL_BUCKET_REGION }}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./ml
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/medicare/ml:${{ env.IMAGE_TAG }}
+            ${{ env.ECR_REGISTRY }}/medicare/ml:latest
+          cache-from: type=gha,scope=ml
+          cache-to: type=gha,mode=max,scope=ml
+
+      - name: Smoke test the ML image with a real prediction
+        run: |
+          docker pull "$ECR_REGISTRY/medicare/ml:$IMAGE_TAG"
+          docker run -d --name ml -p 8000:8000 "$ECR_REGISTRY/medicare/ml:$IMAGE_TAG"
+          for i in $(seq 1 30); do curl -fs localhost:8000/health && break; sleep 2; done
+          curl -fsS -X POST localhost:8000/api/v1/predictions/diabetes \
+            -H 'Content-Type: application/json' \
+            -d '{"age":45,"gender":"male","education_level":"baccalaureat","height_cm":175,"weight_kg":80,"waist_cm":90,"hip_cm":100,"told_high_blood_pressure":"yes","told_high_cholesterol":"no","taking_cholesterol_medication":"no","sleep_hours":7,"ever_smoked":"no","vigorous_activity_frequency":0,"hba1c":5.5,"fasting_glucose":95}' \
+            | tee /dev/stderr | grep -q '"probability"'
+
+  deploy:
+    needs: [build-push, build-ml]
+    # build-ml may be skipped (no model yet); deploy anyway unless something failed.
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    environment: production     # add required reviewers on this environment if you want a manual gate
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload deploy bundle to S3
+        run: |
+          tar czf deploy.tgz -C deploy .
+          aws s3 cp deploy.tgz "s3://${{ vars.DEPLOY_BUCKET }}/releases/$IMAGE_TAG.tgz"
+
+      - name: Run deploy on EC2 through SSM (no SSH, no open port 22)
+        env:
+          WITH_ML: ${{ needs.build-ml.result == 'success' && 'true' || 'false' }}
+        run: |
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "${{ vars.EC2_INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript \
+            --comment "medicare deploy $IMAGE_TAG" \
+            --parameters commands="[
+              \"set -euo pipefail\",
+              \"mkdir -p /opt/medicare && cd /opt/medicare\",
+              \"aws s3 cp s3://${{ vars.DEPLOY_BUCKET }}/releases/$IMAGE_TAG.tgz /tmp/deploy.tgz\",
+              \"tar xzf /tmp/deploy.tgz -C /opt/medicare\",
+              \"IMAGE_TAG=$IMAGE_TAG ECR_REGISTRY=$ECR_REGISTRY AWS_REGION=$AWS_REGION WITH_ML=$WITH_ML bash /opt/medicare/deploy.sh\"
+            ]" \
+            --timeout-seconds 900 \
+            --query Command.CommandId --output text)
+          echo "SSM command: $CMD_ID"
+          for i in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" \
+              --instance-id "${{ vars.EC2_INSTANCE_ID }}" --query Status --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in Pending|InProgress|Delayed) sleep 10 ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$CMD_ID" \
+            --instance-id "${{ vars.EC2_INSTANCE_ID }}" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text
+          echo "Final status: $STATUS"
+          test "$STATUS" = "Success"
+
+      - name: Public smoke test
+        run: |
+          curl -fsS -o /dev/null "${{ vars.PUBLIC_URL }}/login"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "${{ vars.PUBLIC_URL }}/api/account")
+          test "$code" = "401"
