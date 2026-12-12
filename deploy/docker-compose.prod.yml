@@ -1,0 +1,127 @@
+# Production stack on one EC2 host. Images come from ECR, nothing is built here.
+# Only Caddy publishes ports. ML and Nutrition sit on internal networks that only
+# the backend can reach; neither has internet access or AWS credentials.
+
+services:
+  caddy:
+    image: caddy:2.10
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      frontend: { condition: service_healthy }
+      backend: { condition: service_healthy }
+    networks: [edge]
+
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: medicare
+      POSTGRES_USER: medicare
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD missing}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U medicare -d medicare"]
+      interval: 5s
+      timeout: 3s
+      start_period: 60s
+      retries: 20
+    networks: [data]
+    mem_limit: 512m
+
+  backend:
+    image: ${ECR_REGISTRY}/medicare/backend:${IMAGE_TAG}
+    restart: unless-stopped
+    environment:
+      DB_URL: ${DB_URL:-jdbc:postgresql://postgres:5432/medicare}
+      DB_USER: medicare
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET missing}
+      CORS_ORIGINS: ${PUBLIC_URL}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL missing}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD missing}
+      ML_MODE: ${ML_MODE:-static}   # static until the ML image exists
+      ML_BASE_URL: http://ml:8000
+      NUTRITION_ENABLED: ${NUTRITION_ENABLED:-false}
+      NUTRITION_BASE_URL: http://nutrition:8001
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
+    depends_on:
+      postgres: { condition: service_healthy }
+      ml: { condition: service_healthy, required: false }   # absent while ML_MODE=static
+      nutrition: { condition: service_healthy }
+    healthcheck:
+      # Anonymous call must reach Spring Security and get 401.
+      test:
+        - CMD-SHELL
+        - >-
+          bash -ec 'exec 3<>/dev/tcp/127.0.0.1/8080;
+          printf "GET /api/account HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3;
+          read -r protocol status rest <&3;
+          [[ "$$status" == 401 ]]'
+      interval: 10s
+      timeout: 4s
+      start_period: 90s
+      retries: 12
+    networks: [edge, data, ml-private, nutrition-private]
+    mem_limit: 768m
+
+  ml:
+    # Started only with --profile ml (deploy.sh adds it when WITH_ML=true).
+    profiles: [ml]
+    image: ${ECR_REGISTRY}/medicare/ml:${IMAGE_TAG}
+    restart: unless-stopped
+    networks: [ml-private]
+    mem_limit: 512m
+
+  nutrition:
+    image: ${ECR_REGISTRY}/medicare/nutrition:${IMAGE_TAG}
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LLM_PROVIDER: mock
+      SYNTHETIC_DEMO_ENABLED: ${NUTRITION_ENABLED:-false}
+      SYNTHETIC_DATA_ONLY: "true"
+    networks: [nutrition-private]
+    mem_limit: 256m
+
+  frontend:
+    image: ${ECR_REGISTRY}/medicare/frontend:${IMAGE_TAG}
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch("http://127.0.0.1:3000/login", {signal: AbortSignal.timeout(2500)})
+          .then(r => { if (!r.ok) process.exitCode = 1; })
+          .catch(() => { process.exitCode = 1; });
+      interval: 10s
+      timeout: 4s
+      start_period: 30s
+      retries: 12
+    networks: [edge]
+    mem_limit: 384m
+
+networks:
+  edge:
+  data:
+    internal: true
+  ml-private:
+    internal: true
+  nutrition-private:
+    internal: true
+
+volumes:
+  postgres-data:
+  caddy-data:
+  caddy-config:
