@@ -1,0 +1,9 @@
+venv/
+**/__pycache__/
+*.pyc
+.env
+data/
+notes/
+graphs/
+.ipynb_checkpoints/
+app/services/tests/

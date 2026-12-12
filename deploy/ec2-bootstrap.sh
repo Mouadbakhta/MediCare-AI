@@ -2,7 +2,7 @@
 # EC2 user data for Amazon Linux 2023. Paste into "User data" when launching.
 set -euxo pipefail
 dnf update -y
-dnf install -y docker cronie
+dnf install -y docker awscli cronie
 systemctl enable --now docker crond
 
 # docker compose v2 plugin

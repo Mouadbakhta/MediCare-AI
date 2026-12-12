@@ -81,6 +81,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: ./ml
+          file: ./deploy/ml/Dockerfile
           push: true
           tags: |
             ${{ env.ECR_REGISTRY }}/medicare/ml:${{ env.IMAGE_TAG }}
